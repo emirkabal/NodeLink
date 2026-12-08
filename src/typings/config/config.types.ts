@@ -223,6 +223,14 @@ export interface SpotifySourceConfig {
   /** The 'sp_dc' cookie for mobile token generation. */
   sp_dc: string
 
+  /**
+   * How searches use the official Web API when clientId and clientSecret are
+   * set: 'internal' searches the web player's API first (default), 'official'
+   * searches the Web API first, 'hybrid' keeps the internal results and moves
+   * the Web API's top track first. Internal search is the fallback.
+   */
+  searchMode?: 'internal' | 'official' | 'hybrid'
+
   /** If true, extracts cover art color palettes for single tracks. Default: false. */
   extractColors?: boolean
 }

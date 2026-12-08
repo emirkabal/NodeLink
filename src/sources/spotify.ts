@@ -887,6 +887,8 @@ export default class SpotifySource implements SourceInstance {
 
   /**
    * Orchestrates a catalog search using all available authentication tiers.
+   * With official credentials, `searchMode` decides how the Web API is used
+   * ('internal', 'official' or 'hybrid'); internal search is the fallback.
    * Automatically fetches advanced metadata for the top result when using internal search.
    *
    * @param query - The user search query.
@@ -914,51 +916,44 @@ export default class SpotifySource implements SourceInstance {
         Math.max(this.nodelink.options.search?.maxResults ?? 10, 1),
         50
       )
+      const mode = this.config.searchMode ?? 'internal'
+      const hasOfficial = !!(this.config.clientId && this.config.clientSecret)
+
+      // Official first: the Web API's own ranking, internal search if it fails.
+      if (mode === 'official' && hasOfficial) {
+        const results = await this._officialSearch(query, type, limit).catch(
+          () => null
+        )
+        if (results?.length) return { loadType: 'search', data: results }
+      }
+
+      // Hybrid: internal results, with the Web API's top track moved first.
+      let internal: TrackData[] | null | undefined
+      if (mode === 'hybrid' && hasOfficial && type === 'track') {
+        const [found, official] = await Promise.all([
+          this._internalSearch(query, type, limit).catch(() => null),
+          this._officialSearch(query, type, 1).catch(() => null)
+        ])
+        internal = found
+        const results = this._withTopResult(internal ?? [], official?.[0])
+        if (results.length) {
+          await this._fillTopIsrc(results, type)
+          return { loadType: 'search', data: results }
+        }
+      }
 
       // Priority 1: Internal Search (Rich nodes + Local matching)
-      if (this.anonymousToken || this.config.sp_dc) {
-        const data =
-          await this._internalApiRequest<SpotifyGraphQLSearchResponse>(
-            QUERIES.searchDesktop || {
-              name: 'searchDesktop',
-              hash: 'fcad5a3e0d5af727fb76966f06971c19cfa2275e6ff7671196753e008611873c'
-            },
-            {
-              searchTerm: query,
-              offset: 0,
-              limit,
-              numberOfTopResults: 5,
-              includeAudiobooks: false,
-              includeArtistHasConcertsField: false,
-              includePreReleases: false
-            }
-          )
-        if (data?.searchV2) {
-          const results = this._processInternalSearch(data, type)
-          if (results.length > 0) {
-            const first = results[0]
-            if (type === 'track' && first && !first.info.isrc) {
-              const meta = await this._fetchTrackMetadata(first.info.identifier)
-              const isrc = meta?.external_id?.find((e) => e.type === 'isrc')?.id
-              if (isrc) {
-                first.info.isrc = isrc
-                first.encoded = encodeTrack({ ...first.info, details: [] })
-              }
-            }
-            return { loadType: 'search', data: results }
-          }
-        }
+      if (internal === undefined)
+        internal = await this._internalSearch(query, type, limit)
+      if (internal?.length) {
+        await this._fillTopIsrc(internal, type)
+        return { loadType: 'search', data: internal }
       }
 
       // Priority 2: Official Catalog Search
       if (this.accessToken) {
-        const res = await this._apiRequest<
-          Record<string, SpotifyPagingObject<SpotifyTrack | SpotifyArtist>>
-        >(
-          `/search?q=${encodeURIComponent(query)}&type=${type}&limit=${limit}&market=${this.market}`
-        )
-        if (res) {
-          const results = this._processOfficialSearch(res, type)
+        const results = await this._officialSearch(query, type, limit)
+        if (results) {
           return results.length
             ? { loadType: 'search', data: results }
             : { loadType: 'empty', data: {} }
@@ -973,6 +968,98 @@ export default class SpotifySource implements SourceInstance {
           severity: 'fault'
         }
       }
+    }
+  }
+
+  /**
+   * Searches with the web player's internal API.
+   *
+   * @param query - The search query.
+   * @param type - Target type.
+   * @param limit - Maximum results.
+   * @returns The results, or null when the internal API is unavailable.
+   * @internal
+   */
+  private async _internalSearch(
+    query: string,
+    type: string,
+    limit: number
+  ): Promise<TrackData[] | null> {
+    if (!this.anonymousToken && !this.config.sp_dc) return null
+    const data = await this._internalApiRequest<SpotifyGraphQLSearchResponse>(
+      QUERIES.searchDesktop || {
+        name: 'searchDesktop',
+        hash: 'fcad5a3e0d5af727fb76966f06971c19cfa2275e6ff7671196753e008611873c'
+      },
+      {
+        searchTerm: query,
+        offset: 0,
+        limit,
+        numberOfTopResults: 5,
+        includeAudiobooks: false,
+        includeArtistHasConcertsField: false,
+        includePreReleases: false
+      }
+    )
+    if (!data?.searchV2) return null
+    return this._processInternalSearch(data, type)
+  }
+
+  /**
+   * Searches with the official Web API.
+   *
+   * @param query - The search query.
+   * @param type - Target type.
+   * @param limit - Maximum results.
+   * @returns The results, or null when the request failed.
+   * @internal
+   */
+  private async _officialSearch(
+    query: string,
+    type: string,
+    limit: number
+  ): Promise<TrackData[] | null> {
+    const res = await this._apiRequest<
+      Record<string, SpotifyPagingObject<SpotifyTrack | SpotifyArtist>>
+    >(
+      `/search?q=${encodeURIComponent(query)}&type=${type}&limit=${limit}&market=${this.market}`
+    )
+    return res ? this._processOfficialSearch(res, type) : null
+  }
+
+  /**
+   * Places a track first in a result list, removing its other occurrence.
+   *
+   * @param results - The result list.
+   * @param top - The track to place first.
+   * @returns A new list.
+   * @internal
+   */
+  private _withTopResult(
+    results: TrackData[],
+    top: TrackData | undefined
+  ): TrackData[] {
+    if (!top) return results
+    const id = top.info.identifier
+    if (results[0]?.info.identifier === id) return results
+    return [top, ...results.filter((track) => track.info.identifier !== id)]
+  }
+
+  /**
+   * Fetches the ISRC of the first track when the search did not include it.
+   *
+   * @param results - The result list, updated in place.
+   * @param type - Target type.
+   * @internal
+   */
+  private async _fillTopIsrc(results: TrackData[], type: string) {
+    const first = results[0]
+    if (type !== 'track' || !first || first.info.isrc) return
+    const meta = await this._fetchTrackMetadata(first.info.identifier)
+    const isrc = meta?.external_id?.find((e) => e.type === 'isrc')?.id
+    if (isrc) {
+      first.info.isrc = isrc
+      first.encoded = encodeTrack({ ...first.info, details: [] })
     }
   }
 

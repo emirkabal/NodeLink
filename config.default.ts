@@ -571,7 +571,8 @@ export const config: NodelinkConfig = {
       albumPageLoadConcurrency: 5,
       allowExplicit: true,
       allowLocalFiles: false,
-      sp_dc: ''
+      sp_dc: '',
+      searchMode: 'internal'
     },
 
     applemusic: {
